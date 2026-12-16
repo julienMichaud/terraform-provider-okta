@@ -1,10 +1,14 @@
 package idaas
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/okta/terraform-provider-okta/sdk"
+	"github.com/stretchr/testify/require"
 )
 
 func mfaPolicySchemasForTest() []struct {
@@ -119,6 +123,92 @@ func TestSyncSettings_CombinedOktaVerifyKeyStillRoundTrips(t *testing.T) {
 				if len(got) != 0 {
 					t.Errorf("expected %s to be empty, got %v", key, got)
 				}
+			}
+		})
+	}
+}
+
+func TestMfaPolicy_OktaVerifyConfiguration(t *testing.T) {
+	const combined = "okta_verify"
+	const fastpass = "okta_verify_fastpass"
+	const push = "okta_verify_push"
+	const totp = "okta_verify_totp"
+
+	tests := []struct {
+		name          string
+		keys          []string
+		conflictsWith string
+	}{
+		{name: "omitted"},
+		{name: "combined only", keys: []string{combined}},
+		{name: "FastPass only", keys: []string{fastpass}},
+		{name: "Push only", keys: []string{push}},
+		{name: "TOTP only", keys: []string{totp}},
+		{name: "all split keys", keys: []string{fastpass, push, totp}},
+		{name: "combined with FastPass", keys: []string{combined, fastpass}, conflictsWith: fastpass},
+		{name: "combined with Push", keys: []string{combined, push}, conflictsWith: push},
+		{name: "combined with TOTP", keys: []string{combined, totp}, conflictsWith: totp},
+	}
+	for _, policy := range []struct {
+		name        string
+		resource    *schema.Resource
+		requireName bool
+	}{
+		{name: "okta_policy_mfa", resource: resourcePolicyMfa(), requireName: true},
+		{name: "okta_policy_mfa_default", resource: resourcePolicyMfaDefault()},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					raw := map[string]interface{}{"is_oie": true}
+					if policy.requireName {
+						raw["name"] = "test enrollment policy"
+					}
+					for _, key := range tt.keys {
+						raw[key] = map[string]interface{}{"enroll": "OPTIONAL"}
+					}
+					diags := policy.resource.Validate(terraform.NewResourceConfigRaw(raw))
+					if tt.conflictsWith == "" {
+						require.False(t, diags.HasError(), "unexpected validation diagnostics: %+v", diags)
+						return
+					}
+					combinedConflict := fmt.Sprintf("%q: conflicts with %s", combined, tt.conflictsWith)
+					splitConflict := fmt.Sprintf("%q: conflicts with %s", tt.conflictsWith, combined)
+					for _, d := range diags {
+						if d.Severity == diag.Error && (d.Detail == combinedConflict || d.Detail == splitConflict) {
+							return
+						}
+					}
+					t.Fatalf("expected a conflict between %s and %s, got %+v", combined, tt.conflictsWith, diags)
+				})
+			}
+		})
+	}
+}
+
+func TestMfaPolicy_OktaVerifySingleAuthenticatorRoundTrip(t *testing.T) {
+	for _, policy := range mfaPolicySchemasForTest() {
+		t.Run(policy.name, func(t *testing.T) {
+			for _, key := range []string{"okta_verify", "okta_verify_fastpass"} {
+				t.Run(key, func(t *testing.T) {
+					data := schema.TestResourceDataRaw(t, policy.schema, map[string]interface{}{})
+					syncSettings(data, &sdk.SdkPolicySettings{
+						Type: "AUTHENTICATORS",
+						Authenticators: []*sdk.PolicyAuthenticator{{
+							Key:    key,
+							Enroll: &sdk.Enroll{Self: "OPTIONAL"},
+						}},
+					})
+
+					require.Equal(t, map[string]interface{}{"enroll": "OPTIONAL"}, data.Get(key))
+					require.Equal(t, &sdk.SdkPolicySettings{
+						Type: "AUTHENTICATORS",
+						Authenticators: []*sdk.PolicyAuthenticator{{
+							Key:    key,
+							Enroll: &sdk.Enroll{Self: "OPTIONAL"},
+						}},
+					}, buildSettings(data), "round trip should preserve the configured key and omit absent keys")
+				})
 			}
 		})
 	}
